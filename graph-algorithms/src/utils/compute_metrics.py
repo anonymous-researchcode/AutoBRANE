@@ -95,7 +95,7 @@ def compute_accuracy(predictions, references, indices=None):
         edit_distance += metric_max_over_ground_truths(
             edit_distance_score, prediction=pred, ground_truths=gold, xlingual=xlingual
         )
-    accuracy = 1.0 *accuracy / len(references)
+    accuracy = 100.0 * accuracy / len(references)
     edit_distance = edit_distance / len(references)
     metrics = {"accuracy": accuracy, "edit_distance": edit_distance}
     metrics = {k: round(v, 4) for k, v in metrics.items()}
@@ -163,11 +163,11 @@ def compute_metrics_for_sorting(predictions, references, xlingual=False, length=
             exact_match_substring, prediction=pred, ground_truths=gold, xlingual=xlingual,
             keyword="answer", shift_idxes=[i for i in range(1, length+1)]
         )
-    exact_match = 1.0 *exact_match / len(references)
-    compare_accuracy = 1.0 *compare_accuracy / len(references)
-    swap_accuracy = 1.0 *swap_accuracy / len(references)
-    inter_accuracy = 1.0 *inter_accuracy / len(references)
-    answer_accuracy = 1.0 *answer_accuracy / len(references)
+    exact_match = 100.0 * exact_match / len(references)
+    compare_accuracy = 100.0 * compare_accuracy / len(references)
+    swap_accuracy = 100.0 * swap_accuracy / len(references)
+    inter_accuracy = 100.0 * inter_accuracy / len(references)
+    answer_accuracy = 100.0 * answer_accuracy / len(references)
     
     metrics = {"exact_match": exact_match, "compare_accuracy": compare_accuracy, 
                "swap_accuracy": swap_accuracy, "inter_accuracy": inter_accuracy,
@@ -237,11 +237,11 @@ def compute_metrics(predictions, references, xlingual=False):
         rouge2 += metric_max_over_ground_truths(
             rouge2_score, prediction=pred, ground_truths=gold, xlingual=xlingual
         )
-    accuracy = 1.0 *accuracy / len(references)
-    exact_match = 1.0 *exact_match / len(references)
-    rouge1 = 1.0 *rouge1 / len(references)
-    rougeL = 1.0 *rougeL / len(references)
-    rouge2 = 1.0 *rouge2 / len(references)
+    accuracy = 100.0 * accuracy / len(references)
+    exact_match = 100.0 * exact_match / len(references)
+    rouge1 = 100.0 * rouge1 / len(references)
+    rougeL = 100.0 * rougeL / len(references)
+    rouge2 = 100.0 * rouge2 / len(references)
     metrics = {"accuracy": accuracy, "exact_match": exact_match, "rouge1": rouge1, "rougeL": rougeL, "rouge2": rouge2}
     metrics = {k: round(v, 4) for k, v in metrics.items()}
     return metrics

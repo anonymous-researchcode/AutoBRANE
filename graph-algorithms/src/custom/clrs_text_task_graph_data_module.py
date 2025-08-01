@@ -66,7 +66,6 @@ def to_data(input_str, output_str):
     input_attributes.append('pos')
 
     # Parse outputs
-    #print(output_str)
     data_dict["y"] = to_node_labels(output_str)
     
     data_dict = {k: to_torch(v) for k,v in data_dict.items()}

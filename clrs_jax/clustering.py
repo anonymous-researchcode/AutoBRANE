@@ -224,17 +224,3 @@ def run_regularized_sdp_clustering(task_affinities, size_lam):
         print(" ".join([str(idx) for idx in assignment[cluster_idx]]))
 
     return X_final, assignment
-
-# # %%
-# task_affinities = np.load('task_affinities_pairwise_youtube_10.npy')
-
-# # %%
-# for k in np.arange(50, 101, 5):
-#     assignment = run_sdp_clustering(task_affinities, int(k))
-#     density = compute_average_density(task_affinities, assignment)
-#     print(f'k={k}, density={density}')
-
-# # %%
-# X_final, assignment = run_regularized_sdp_clustering(task_affinities, size_lam=0.2)
-# density = compute_average_density(task_affinities, assignment)
-# print(f'density={density}', len(assignment))

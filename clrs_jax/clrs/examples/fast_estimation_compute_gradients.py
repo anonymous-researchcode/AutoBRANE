@@ -17,8 +17,7 @@ import wandb
 import pickle
 import haiku as hk
 
-from pynvml import *
-import time
+from clrs import utils
 
 flags.DEFINE_list('algorithms', ['dijkstra'], 'Which algorithms to run.')
 flags.DEFINE_list('train_lengths', ['16'],
@@ -394,23 +393,6 @@ def create_samplers(rng, train_lengths: List[int]):
           spec_list, is_graph_fts_avail)
 
 
-def print_gpu_utilization():
-    nvmlInit()
-    memory = 0
-    handle = nvmlDeviceGetHandleByIndex(0)
-    info = nvmlDeviceGetMemoryInfo(handle)
-    # print(info.used, info.total)
-    print(f"GPU memory occupied: {info.used//1024**2} MB.")
-    memory += info.used//1024**2
-
-    handle = nvmlDeviceGetHandleByIndex(1)
-    info = nvmlDeviceGetMemoryInfo(handle)
-    # print(info.used, info.total)
-    print(f"GPU memory occupied: {info.used//1024**2} MB.")
-    memory += info.used//1024**2
-    print(f"Total GPU memory occupied: {memory} MB.")
-
-
 def load_branching_structure(branching_structure_dir, algorithms, num_layers):
   """Load the branching structure of the model."""
   branching_structure = []
@@ -453,40 +435,13 @@ def main(unused_argv):
    test_samplers, test_sample_counts,
    spec_list, is_graph_fts_avail) = create_samplers(rng, train_lengths)
 
-  if FLAGS.wandb_project:
-    if FLAGS.ood_val:
-        val_size = [32]
-    else:
-        val_size = [np.amax(train_lengths)]
-    config = {
-      "processor": FLAGS.processor_type,
-      "algorithm": FLAGS.algorithms[0],
-      "activation": FLAGS.activation,
-      "step_nums": FLAGS.train_steps,
-      "lr": FLAGS.learning_rate,
-      "batch_size": FLAGS.batch_size,
-      "nb_heads": FLAGS.nb_heads,
-      "num_layers": FLAGS.num_layers,
-      "hidden_size": FLAGS.hidden_size,
-      "attention_dropout_rate": FLAGS.attention_dropout_prob,
-      "norm_first_att": FLAGS.norm_first_att,
-      "seed_param": FLAGS.seed,
-      "readout": FLAGS.node_readout,
-      "ood_val": FLAGS.ood_val,
-      "val_size": val_size,
-    }
-    wandb.init(
-      entity=FLAGS.wandb_entity,
-      project=FLAGS.wandb_project,
-      name=FLAGS.wandb_name,
-      config={"dataset": "clrs30", **dict(config)},
-    )
-
+  # Load branching structure
   if FLAGS.use_branching_structure:
     branching_structure = load_branching_structure(FLAGS.branching_structure_dir, FLAGS.algorithms, FLAGS.num_layers)
   else:
     branching_structure = None
 
+  # Create model
   processor_factory = clrs.get_processor_factory(
       FLAGS.processor_type,
       use_ln=FLAGS.use_ln,
@@ -538,36 +493,13 @@ def main(unused_argv):
     train_model = eval_model
 
   # Training loop.
-  best_score = -1.0
-  current_train_items = [0] * len(FLAGS.algorithms)
   step = 0
-  next_eval = 0
   # Make sure scores improve on first step, but not overcome best score
   # until all algos have had at least one evaluation.
-  val_scores = [-99999.9] * len(FLAGS.algorithms)
   length_idx = 0
-  accum_loss = 0
 
   for algo_idx in range(len(train_samplers)):
     logging.info(f"{FLAGS.algorithms[algo_idx]} has graph features: {is_graph_fts_avail[algo_idx]}")
-  # Note: start training loop
-  start_time = time.time()
-
-  def restore_model(model, file_name: str, change_algo_index=0):
-    """Restore model from `file_name`."""
-    path = os.path.join(model.checkpoint_path, file_name)
-    new_params = {}
-    with open(path, 'rb') as f:
-      restored_state = pickle.load(f)
-      restored_params = restored_state['params']
-      for key in restored_params:
-        if "processor" in key:
-          new_params[key] = restored_params[key]
-        if "encoders_decoders" in key and "algo_{}".format(int(change_algo_index)) in key:
-          new_params[key.replace("algo_{}".format(int(change_algo_index)), "algo_{}".format(0))] = restored_params[key]
-
-      model.params = hk.data_structures.merge(model.params, new_params)
-    logging.info('Model restored from %s', path)
 
   while step < FLAGS.train_steps:
     feedback_list = [next(t) for t in train_samplers]
@@ -575,16 +507,7 @@ def main(unused_argv):
     # Initialize model.
     if step == 0:
       all_features = [f.features for f in feedback_list]
-      if FLAGS.chunked_training:
-        # We need to initialize the model with samples of all lengths for
-        # all algorithms. Also, we need to make sure that the order of these
-        # sample sizes is the same as the order of the actual training sizes.
-        all_length_features = [all_features] + [
-            [next(t).features for t in train_samplers]
-            for _ in range(len(train_lengths))]
-        train_model.init(all_length_features[:-1], FLAGS.seed + 1)
-      else:
-        train_model.init(all_features, is_graph_fts_avail, FLAGS.seed + 1)
+      train_model.init(all_features, is_graph_fts_avail, FLAGS.seed + 1)
 
       # Initialize projection matrix
       gradient_dim = 0
@@ -605,43 +528,45 @@ def main(unused_argv):
       matrix_P *= 1 / np.sqrt(project_dim)
 
       # load checkpoint 
-      restore_model(train_model, 'best.pkl', change_algo_index=FLAGS.change_algo_index)
+      utils.restore_model(train_model, 'best.pkl', change_algo_index=FLAGS.change_algo_index)
 
     # Training step. Note: if there are multiple samplers, it will apply one step per sampler
     for algo_idx in range(len(train_samplers)):
       feedback = feedback_list[algo_idx]
       rng_key, new_rng_key = jax.random.split(rng_key)
-      if FLAGS.chunked_training:
-        # In chunked training, we must indicate which training length we are
-        # using, so the model uses the correct state.
-        length_and_algo_idx = (length_idx, algo_idx)
-      else:
-        # In non-chunked training, all training lengths can be treated equally,
-        # since there is no state to maintain between batches.
-        length_and_algo_idx = algo_idx
+      # In non-chunked training, all training lengths can be treated equally,
+      # since there is no state to maintain between batches.
+      length_and_algo_idx = algo_idx
       # Note: computing the loss follows: 
       #     feedback --> jitted_feedback --> _feedback --> _loss + _update_params
       # compute gradients
       #     compute_output_function_gradients --> jitted_compute_output_function_value_grads --> _compute_output_function_gradients
       gradients_list, labels_list, masks_list = train_model.compute_output_function_gradients(rng_key, feedback, is_graph_fts_avail[algo_idx], length_and_algo_idx)
       
+      ''' Debug code '''
+      # # Gradients are a dictionary of dictionaries 
+      # for gradients in gradients_list:
+      #   for key in gradients:
+      #     print(key, list(gradients[key].keys()))
+      ''' Debug code '''
+
       def flatten_gradients(gradients, is_hints = False):
-        # length of gradients is 1
         return_params = []
         for name, params in gradients.items():
           if "processor" in name and ("layer_norm" not in name):
-            params = jax.tree.flatten(params)[0]
-            if len(params[0].shape) == 4:
+            params = list(params.values())
+            if len(params[0].shape) >= 4 and is_hints:
               length, batch_size, num_nodes = params[0].shape[0], params[0].shape[1], params[0].shape[2]
               params = [param.reshape(length, batch_size, num_nodes, -1) for param in params]
               params = np.concatenate(params, axis=3)
-            elif len(params[0].shape) == 3:
+            elif len(params[0].shape) == 3 or len(params[0].shape) == 4:
               batch_size, num_nodes = params[0].shape[0], params[0].shape[1]
               params = [param.reshape(batch_size, num_nodes, -1) for param in params]
               params = np.concatenate(params, axis=2)
             else:
               return []
             return_params.append(params)
+                    
         if len(return_params[0].shape) == 4:
           return_params = np.concatenate(return_params, axis=3)
         else:
@@ -659,13 +584,17 @@ def main(unused_argv):
         gradients = gradients * masks.reshape(*masks.shape, 1)
         gradients = gradients.reshape(-1, gradients.shape[-1])
         labels = labels.reshape(-1)
-        final_gradients.append(gradients)
-        final_labels.append(labels)
+        if len(gradients) == len(labels): 
+          final_gradients.append(gradients)
+          final_labels.append(labels)
+        else:
+          logging.info(f"Gradients and labels have different lengths: {len(gradients)} and {len(labels)}")
+
       final_gradients = np.concatenate(final_gradients, axis=0)
       final_labels = np.concatenate(final_labels, axis=0)
       final_gradients = final_gradients @ matrix_P
       np.save(f"{gradients_dir}/gradients_{step}_algorithm_{algo_idx}.npy", final_gradients)
-      np.save(f"{gradients_dir}/labels_{step}_algorithm_{algo_idx}.npy", labels)
+      np.save(f"{gradients_dir}/labels_{step}_algorithm_{algo_idx}.npy", final_labels)
     step += 1
 
   logging.info('Done!')

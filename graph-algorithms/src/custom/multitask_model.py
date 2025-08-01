@@ -13,6 +13,7 @@ import os
 from sklearn.metrics import accuracy_score, f1_score
 from src.utils.compute_metrics import compute_accuracy
 from pynvml import *
+from src.utils.math_utils import eval_results_math, eval_results_gsm8k
 
 def print_gpu_utilization():
     nvmlInit()
@@ -20,6 +21,12 @@ def print_gpu_utilization():
     info = nvmlDeviceGetMemoryInfo(handle)
     # print(info.used, info.total)
     print(f"GPU memory occupied: {info.used//1024**2} MB.")
+
+
+'''
+TODO:
+- Modify compute gradients
+'''
 
 class MultitaskModel(pl.LightningModule):
     validation_predictions: Dict
@@ -30,7 +37,8 @@ class MultitaskModel(pl.LightningModule):
                 # more advanced parameters (set to default if only fine-tuning)
                 use_sample_weights=False, fit_least_square = False, compute_gradients = False,
                 compute_gradients_seed = 0, project_gradients_dim = 200, gradients_dir = "test", 
-                compute_gradients_steps = 1e7, start_step = 0, evaluate_cot=False):
+                compute_gradients_steps = 1e7, start_step = 0, only_compute_outputs = False,
+                evaluate_cot=False, train_invariant_mix=False, eval_math=False, eval_clrs=False):
         """
         - completion_metadata: metaddata used to save completions. If None, completions are not saved.
           `epoch_N` is appended to the `train_key` when saving intermediate validation completions.
@@ -53,26 +61,47 @@ class MultitaskModel(pl.LightningModule):
         self.fit_least_square = fit_least_square # Gradient Boosting
 
         self.compute_gradients = compute_gradients
+        self.gradients_dim = 0
+        self.removing_keys = ["shared", "lm_head", "wte", "wpe", "ln", "embed_tokens", "norm", "word_embeddings" ]
+        for name, param in model.named_parameters():
+            if any([key in name for key in self.removing_keys]):
+                continue
+            if param.requires_grad:
+                self.gradients_dim += param.numel()
+        self.project_gradients_dim = project_gradients_dim
+        self.compute_gradients_seed = compute_gradients_seed
+        self.only_compute_outputs = only_compute_outputs
         if compute_gradients:
-            gradient_dim = 0
-            self.removing_keys = ["shared", "lm_head", "wte", "wpe", "ln", "embed_tokens", "norm", "word_embeddings" ]
-            for name, param in model.named_parameters():
-                if any([key in name for key in self.removing_keys]):
-                    continue
-                if param.requires_grad:
-                    gradient_dim += param.numel()
-            print("Creating project matrix with dimensions: ", gradient_dim, project_gradients_dim)
-
-            np.random.seed(compute_gradients_seed)
-            self.project_matrix = (2 * np.random.randint(2, size=(gradient_dim, project_gradients_dim)) - 1).astype(float)
-            self.project_matrix *= 1 / np.sqrt(project_gradients_dim)
-            self.gradient_dir = f"./gradients/{gradients_dir}"
-            if not os.path.exists(self.gradient_dir):
-                os.makedirs(self.gradient_dir)
+            self.gradients_dir = f"./gradients/{gradients_dir}"
+            if not os.path.exists(self.gradients_dir):
+                os.makedirs(self.gradients_dir)
+            for task_name in self.task_names:
+                task_dir = os.path.join(self.gradients_dir, task_name)
+                if not os.path.exists(task_dir):
+                    os.makedirs(task_dir)
+            self.initialize_project_matrix(self.compute_gradients_seed)
+        
         self.param_names = [name for name, param in model.named_parameters() if param.requires_grad]
         self.compute_gradients_steps = compute_gradients_steps
         self.start_step = start_step
-        self.evaluate_cot = evaluate_cot # deprecated
+
+        self.evaluate_cot = evaluate_cot # For GraphWiz
+        self.eval_math = eval_math # For MATH/GSM8K dataset
+        self.eval_clrs = eval_clrs # For CLRS dataset
+        self.train_invariant_mix = train_invariant_mix
+
+    def initialize_project_matrix(self, seed):
+        """
+        Initialize the project matrix with random values.
+        """
+        print("Creating project matrix with dimensions: ", self.gradients_dim, self.project_gradients_dim, "seed: ", seed)
+        np.random.seed(seed)
+        if self.project_gradients_dim < 0:
+            self.project_matrix = None
+        else:
+            self.project_matrix = (2 * np.random.randint(2, size=(self.gradients_dim, self.project_gradients_dim)) - 1).astype(float)
+            self.project_matrix *= 1 / np.sqrt(self.project_gradients_dim)
+        self.current_project_seed = seed
 
     def get_trainable_parameters(self):
         return [param for name, param in self.model.named_parameters()\
@@ -93,6 +122,8 @@ class MultitaskModel(pl.LightningModule):
             kwargs["original_input_ids"] = batch["original_input_ids"]
         if self.model_type == "encoder_decoder":
             kwargs["decoder_attention_mask"] = batch["decoder_attention_mask"]
+        if self.train_invariant_mix:
+            kwargs["invariant_mask"] = batch["invariant_mask"]
         
         if self.use_sample_weights:
             logits = self.model(**kwargs)["logits"]
@@ -150,7 +181,6 @@ class MultitaskModel(pl.LightningModule):
             kwargs["original_input_ids"] = batch["original_input_ids"]
         if self.model_type == "encoder_decoder":
             kwargs["decoder_attention_mask"] = batch["decoder_attention_mask"]
-        
         forward_output = self.model(**kwargs)
 
         if batch_idx == 1:
@@ -164,6 +194,15 @@ class MultitaskModel(pl.LightningModule):
             gold_answers = batch["labels"].clone()
             gold_answers[gold_answers == -100] = self.tokenizer.pad_token_id
             output_len = (gold_answers != self.tokenizer.pad_token_id).sum(dim=1).max().item()
+
+            ''' Compute the logits of the labels '''
+            is_label_mask = batch["labels"][:, 1:].contiguous() != -100
+            logits = forward_output["logits"][:, :-1].contiguous()
+            preds = logits[is_label_mask]
+            preds = torch.argmax(preds, dim=-1).cpu().numpy()
+
+            labels = batch["labels"][:, 1:][is_label_mask]
+            labels = labels.cpu().numpy()
 
             generate_output = self.generate_output
             if hasattr(self.model, "only_train_graph") and self.model.only_train_graph:
@@ -188,7 +227,7 @@ class MultitaskModel(pl.LightningModule):
                     self.tokenizer.padding_side = 'right'
                     inputs = self.transfer_batch_to_device(inputs, self.device, batch_idx)
 
-                    output = self.model.generate(**inputs, graph_data=batch["graph_data"], max_length=self.max_length+self.max_output_length,
+                    output = self.model.generate(**inputs, graph_data=batch["graph_data"], max_length=self.max_length+self.max_output_length, max_new_tokens=self.max_output_length,
                                                 pad_token_id=self.tokenizer.pad_token_id,
                                                 eos_token_id=self.tokenizer.eos_token_id).detach()
                 else:
@@ -198,9 +237,11 @@ class MultitaskModel(pl.LightningModule):
                     inputs = self.tokenizer(inputs, return_tensors="pt", padding=True, truncation=True)
                     self.tokenizer.padding_side = 'right'
                     inputs = self.transfer_batch_to_device(inputs, self.device, batch_idx)
-                    output = self.model.generate(**inputs, max_length=self.max_length+self.max_output_length,
+                    output = self.model.generate(**inputs, max_length=self.max_length+self.max_output_length,max_new_tokens=self.max_output_length,
                                                 pad_token_id=self.tokenizer.pad_token_id,
-                                                eos_token_id=self.tokenizer.eos_token_id).detach()
+                                                eos_token_id=self.tokenizer.eos_token_id,
+                                                do_sample=True, temperature=0.8
+                                                ).detach()
                 input_len = inputs["input_ids"].shape[1]
                 output[:, :input_len] = self.tokenizer.pad_token_id
                 if not self.evaluate_cot:
@@ -215,9 +256,13 @@ class MultitaskModel(pl.LightningModule):
             "loss": forward_output['loss'],
             "answers": gold_answers,
             "generates": output,
+            "pred_ids": preds,
+            "label_ids": labels,
         }
         if hasattr(self.model, "only_train_graph") and self.model.only_train_graph:
             output_dict.update({"graph_accuracy": forward_output.graph_accuracy})
+        if "only_answer" in batch:
+            output_dict.update({"only_answer": batch["only_answer"]})
         self.validation_step_outputs.append(output_dict)
         return output_dict
     
@@ -255,8 +300,7 @@ class MultitaskModel(pl.LightningModule):
 
         # obtain the outputs and gradients of the outputs
         if self.compute_gradients:
-            # TODO: adjust to multiple outputs
-            gradients = []; returned_outputs = np.zeros(labels.shape)
+            gradients = []; returned_outputs = np.zeros(labels.shape[0])
             label_counts = is_label_mask.sum(dim = 1)
             tmp_logits = logits[is_label_mask]
             tmp_probs = torch.softmax(tmp_logits, dim=-1)
@@ -267,22 +311,36 @@ class MultitaskModel(pl.LightningModule):
             outputs[outputs<0.001] += 1e-2            
             outputs = torch.log(outputs/(1-outputs))
             
-            for i in range(len(labels)):
-                start = label_counts[:i].sum() if i > 0 else 0  
-                end = label_counts[:i+1].sum()
-                if end <= start :
-                    tmp_gradient = np.zeros(self.project_matrix.shape[1])
-                    tmp_outputs = torch.zeros(1)
-                else:
-                    tmp_outputs = outputs[start:end+1]
-                    tmp_gradient = torch.autograd.grad(tmp_outputs.mean(), self.get_trainable_parameters(), retain_graph=True, create_graph=False)
-                    tmp_gradient = torch.cat([gradient.reshape(-1) for gradient in tmp_gradient]).cpu().type(torch.float32).numpy() # flatten gradients
-                    tmp_gradient = (tmp_gradient.reshape(1, -1) @ self.project_matrix).flatten()
-                gradients.append(tmp_gradient)
-                returned_outputs[i, :tmp_outputs.size(0)] = tmp_outputs.clone().detach().cpu().type(torch.float32).numpy()
-            gradients = np.array(gradients)
-            np.save(f"{self.gradient_dir}/train_batch_{batch_idx}_gradients.npy", gradients)
-            np.save(f"{self.gradient_dir}/train_batch_{batch_idx}_outputs.npy", returned_outputs)
+            if not self.only_compute_outputs:
+                for i in range(len(labels)):
+                    start = label_counts[:i].sum() if i > 0 else 0  
+                    end = label_counts[:i+1].sum()
+                    if end <= start :
+                        print("No gradients to compute for this sample")
+                        continue
+                    else:
+                        tmp_outputs = outputs[start:end] # taking the average over the output positions
+                        tmp_gradient = torch.autograd.grad(tmp_outputs.mean(), self.get_trainable_parameters(), retain_graph=True, create_graph=False)
+                        tmp_gradient = torch.cat([gradient.reshape(-1) for gradient in tmp_gradient]).cpu().type(torch.float32).numpy() # flatten gradients
+                        if self.project_matrix is None:
+                            tmp_seed_gradient = tmp_gradient
+                        else:
+                            tmp_seed_gradient = (tmp_gradient.reshape(1, -1) @ self.project_matrix).flatten()
+                        gradients.append(tmp_seed_gradient)
+                        returned_outputs[i] = tmp_outputs.clone().detach().mean().cpu().type(torch.float32).item()
+                gradients = [np.array(gradient) for gradient in gradients]
+                np.save(f"{self.gradients_dir}/{task_name}/train_batch_{batch_idx}_gradients.npy", gradients)
+            else:
+                for i in range(len(labels)):
+                    start = label_counts[:i].sum() if i > 0 else 0  
+                    end = label_counts[:i+1].sum()
+                    if end <= start :
+                        print("No gradients to compute for this sample")
+                        continue
+                    else:
+                        tmp_outputs = outputs[start:end]
+                        returned_outputs[i] = tmp_outputs.clone().detach().mean().cpu().type(torch.float32).item()
+            np.save(f"{self.gradients_dir}/{task_name}/train_batch_{batch_idx}_outputs.npy", returned_outputs)
             forward_output['loss'].detach(); logits.detach()
             forward_output['logits'].detach()
             return {} 
@@ -316,7 +374,7 @@ class MultitaskModel(pl.LightningModule):
                 self.tokenizer.padding_side = 'right'
                 inputs = self.transfer_batch_to_device(inputs, self.device, batch_idx)
 
-                output = self.model.generate(**inputs, graph_data=batch["graph_data"], max_length=self.max_length+self.max_output_length,
+                output = self.model.generate(**inputs, graph_data=batch["graph_data"], max_length=self.max_length+self.max_output_length,max_new_tokens=self.max_output_length,
                                             pad_token_id=self.tokenizer.pad_token_id,
                                             eos_token_id=self.tokenizer.eos_token_id).detach()
             else:
@@ -326,9 +384,10 @@ class MultitaskModel(pl.LightningModule):
                 inputs = self.tokenizer(inputs, return_tensors="pt", padding=True, truncation=True)
                 self.tokenizer.padding_side = 'right'
                 inputs = self.transfer_batch_to_device(inputs, self.device, batch_idx)
-                output = self.model.generate(**inputs, max_length=self.max_length+self.max_output_length,
+                output = self.model.generate(**inputs, max_length=self.max_length+self.max_output_length,max_new_tokens=self.max_output_length,
                                             pad_token_id=self.tokenizer.pad_token_id,
-                                            eos_token_id=self.tokenizer.eos_token_id).detach()
+                                            eos_token_id=self.tokenizer.eos_token_id,
+                                            do_sample=True, temperature=0.8).detach()
             input_len = inputs["input_ids"].shape[1]
             output[:, :input_len] = self.tokenizer.pad_token_id
             if not self.evaluate_cot:
@@ -355,8 +414,11 @@ class MultitaskModel(pl.LightningModule):
         Note, `all_gather` *concatenates* tensors from all GPUs along the first dimension.
         """
         summary = {f"{task_name}_loss": 0 for task_name in self.task_names}
+        summary.update({f"{task_name}_accuracy_score": 0 for task_name in self.task_names})
         summary.update({f"{task_name}_accuracy": 0 for task_name in self.task_names})
         summary.update({f"{task_name}_edit_distance": 0 for task_name in self.task_names})
+        if self.eval_math:
+            summary.update({f"{task_name}_reasoning_accuracy": 0 for task_name in self.task_names})
 
         # average loss
         outputs = self.validation_step_outputs
@@ -380,14 +442,16 @@ class MultitaskModel(pl.LightningModule):
                 if task_counts[task_name] > 0:
                     summary[f"{task_name}_loss"] /= task_counts[task_name]
                     summary[f"{task_name}_accuracy"] /= task_counts[task_name]
-        if generate_output:
-            task_counts = {task_name: 0 for task_name in self.task_names}
-            for step, batch in enumerate(outputs):
-                task_name = batch["task_name"]
-                if len(batch["answers"]) == 0:
-                    continue
-                summary[f"{task_name}_loss"] += batch["loss"].item()*len(batch["answers"]) if torch.isnan(batch["loss"]) == False else 0
 
+        task_counts = {task_name: 0 for task_name in self.task_names}
+        label_counts = {task_name: 0 for task_name in self.task_names}
+        for step, batch in enumerate(outputs):
+            task_name = batch["task_name"]
+            if len(batch["answers"]) == 0:
+                continue
+            summary[f"{task_name}_loss"] += batch["loss"].item()*len(batch["answers"]) if torch.isnan(batch["loss"]) == False else 0
+            summary[f"{task_name}_accuracy_score"] += accuracy_score(batch["label_ids"], batch["pred_ids"])*len(batch["label_ids"])*100
+            if generate_output:
                 pred_answers = self.tokenizer.batch_decode(batch['generates'], skip_special_tokens=True)
                 gold_answers = self.tokenizer.batch_decode(batch['answers'], skip_special_tokens=True)
                 if step == 0:
@@ -396,35 +460,72 @@ class MultitaskModel(pl.LightningModule):
                 if self.evaluate_cot:
                     # remove the steps and only keeps the answers
                     for i, answer in enumerate(pred_answers):
-                        if "Answer:" in answer:
-                            answer = answer[answer.index("Answer:")+7:]
+                        if "###" in answer:
+                            answer = answer[answer.index("###")+3:]
                             pred_answers[i] = answer
                         else:
                             pred_answers[i] = answer
                     for i, answer in enumerate(gold_answers):
-                        if "Answer:" in answer:
-                            answer = answer[answer.index("Answer:")+7:]
+                        if "###" in answer:
+                            answer = answer[answer.index("###")+3:]
                             gold_answers[i] = answer
                         else:
                             gold_answers[i] = answer
+                if self.eval_clrs:
+                    # For CLRS dataset, we need to remove the steps and only keep the answers
+                    for i, answer in enumerate(pred_answers):
+                        if "|" in answer:
+                            answer = answer[answer.index("|")+1:]
+                            pred_answers[i] = answer
+                        else:
+                            pred_answers[i] = answer
+                    for i, answer in enumerate(gold_answers):
+                        if "|" in answer:
+                            answer = answer[answer.index("|")+1:]
+                            gold_answers[i] = answer
+                        else:
+                            gold_answers[i] = answer
+                
                 gold_answers = [[answer] for answer in gold_answers]
                 metrics = compute_accuracy(pred_answers, gold_answers, indices=batch.get("indexes", None))
                 summary[f"{task_name}_accuracy"] += metrics["accuracy"]*len(batch["answers"])
                 summary[f"{task_name}_edit_distance"] += metrics["edit_distance"]*len(batch["answers"])
-                task_counts[task_name] += len(batch["answers"])
             
-            for task_name in self.task_names:
-                if task_counts[task_name] > 0:
-                    summary[f"{task_name}_loss"] /= task_counts[task_name]
+                if self.eval_math:
+                    only_answer = self.tokenizer.batch_decode(batch['only_answer'], skip_special_tokens=True)
+                    if step == 0:
+                        print("only_answer", only_answer[:4])
+                    correct = 0; count = 0; eval_func = eval_results_math if task_name == "math" else eval_results_gsm8k
+                    for pred, gold in zip(pred_answers, only_answer):
+                        if eval_func(pred, gold[0]):
+                            correct += 1
+                        count += 1
+                    summary[f"{task_name}_reasoning_accuracy"] += correct * 100
+
+            task_counts[task_name] += len(batch["answers"])
+            label_counts[task_name] += batch["label_ids"].shape[0]
+        
+        for task_name in self.task_names:
+            if task_counts[task_name] > 0:
+                summary[f"{task_name}_loss"] /= task_counts[task_name]
+                summary[f"{task_name}_accuracy_score"] = (summary[f"{task_name}_accuracy_score"]/label_counts[task_name]) if label_counts[task_name] > 0 else 0
+
+                if generate_output:
                     summary[f"{task_name}_accuracy"] /= task_counts[task_name]
                     summary[f"{task_name}_edit_distance"] /= task_counts[task_name]
+                    if self.eval_math:
+                        summary[f"{task_name}_reasoning_accuracy"] /= task_counts[task_name]
 
         # average accuracy and f1 score
-        summary.update({"accuracy": np.mean([summary[f"{task_name}_accuracy"] for task_name in self.task_names])})
-        summary.update({"edit_distance": np.mean([summary[f"{task_name}_edit_distance"] for task_name in self.task_names])})
+        summary.update({"accuracy_score": np.mean([summary[f"{task_name}_accuracy_score"] for task_name in self.task_names])})
+        if generate_output:
+            summary.update({"accuracy": np.mean([summary[f"{task_name}_accuracy"] for task_name in self.task_names])})
+            summary.update({"edit_distance": np.mean([summary[f"{task_name}_edit_distance"] for task_name in self.task_names])})
+            if self.eval_math:
+                summary.update({"reasoning_accuracy": np.mean([summary[f"{task_name}_reasoning_accuracy"] for task_name in self.task_names])})
 
         # Log metrics
-        logging.info(summary)
+        print(summary)
         if summary:
             for key, value in summary.items():
                 if "accuracy" in key:
